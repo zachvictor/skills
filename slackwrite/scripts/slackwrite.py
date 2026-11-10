@@ -38,7 +38,8 @@ one ticket and that ticket directory exists, else to
 tmp/slackwrite/slack-<type>.md. Each run replaces the file.
 
 Jira links use `site` from the jira-ticket config: $JIRA_TICKET_CONFIG, then
-~/.claude/jira-ticket.toml.
+~/.claude/jira-ticket.toml. Only that file counts, not the team files that it
+includes.
 """
 
 from __future__ import annotations
@@ -57,7 +58,8 @@ from pathlib import Path
 SLACKCOPY = Path(__file__).resolve().parent / "slackcopy"
 
 # The same lookup as config_path() in jira-ticket/scripts/jira_ticket.py. This
-# script reads only `site` from that file.
+# script reads only `site` from that file, and does not follow its [[include]]
+# tables: a second loader would be a second copy of jira-ticket's merge rules.
 JIRA_CONFIG_ENV = "JIRA_TICKET_CONFIG"
 DEFAULT_JIRA_CONFIG = Path.home() / ".claude" / "jira-ticket.toml"
 
