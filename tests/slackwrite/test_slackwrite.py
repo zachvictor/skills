@@ -150,11 +150,30 @@ def test_repo_forge_is_github_only_on_github_com(host, forge):
             "fix(ACME-12): key not at the end",
             ("fix(ACME-12): key not at the end", None),
         ),
+        # The forge does not call it a draft, so the prefix is part of the title.
         ("Draft: fix: wip (ACME-12)", ("Draft: fix: wip", "ACME-12")),
     ],
 )
 def test_split_title(title, expected):
-    assert sw.split_title(title) == expected
+    assert sw.split_title(title, draft=False) == expected
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Draft: fix: wip (ACME-12)", ("fix: wip", "ACME-12")),
+        ("[Draft] fix: wip", ("fix: wip", None)),
+        ("(draft) fix: wip", ("fix: wip", None)),
+        ("DRAFT:fix: wip", ("fix: wip", None)),
+        ("Draft: [Draft] fix: wip", ("fix: wip", None)),
+        # A GitHub draft has no prefix.
+        ("fix: wip (ACME-12)", ("fix: wip", "ACME-12")),
+        # Only a prefix counts.
+        ("fix: undo the draft: flag", ("fix: undo the draft: flag", None)),
+    ],
+)
+def test_split_title_removes_the_draft_prefix_of_a_draft(title, expected):
+    assert sw.split_title(title, draft=True) == expected
 
 
 # --- render_mr ---------------------------------------------------------------
@@ -208,6 +227,24 @@ def test_render_many_mrs():
     )
 
 
+def draft(mr: sw.MR) -> sw.MR:
+    return dataclasses.replace(mr, draft=True)
+
+
+def test_render_one_mr_marks_a_draft():
+    text = sw.render_mr("query-api", [draft(mr(5, "chore: tidy", None))], SITE)
+    assert text.splitlines()[0] == f"query-api: [MR !5]({url(5)}) (draft)  "
+
+
+def test_render_many_mrs_marks_each_draft():
+    mrs = [mr(5, "chore: tidy", None), draft(mr(6, "fix: bug", None))]
+    text = sw.render_mr("query-api", mrs, SITE)
+    assert text.splitlines()[2:4] == [
+        f"- [!5]({url(5)}) chore: tidy",
+        f"- [!6]({url(6)}) (draft) fix: bug",
+    ]
+
+
 def test_render_one_mr_puts_each_note_on_a_line():
     text = sw.render_mr("query-api", [mr(5, "chore: tidy", None)], SITE, ["A.", "B."])
     assert text.splitlines()[2:] == ["A.  ", "B.  ", "_Please review_"]
@@ -248,6 +285,13 @@ def test_gitlab_graphql_reports_a_project_that_the_user_cannot_see(monkeypatch):
 def test_parse_mr():
     assert sw.parse_mr(node(7, target="feat/6"), REPO) == sw.MR(
         sw.GITLAB, 7, url(7), "feat: change 7", "ACME-7", False, "feat/7", "feat/6"
+    )
+
+
+def test_parse_mr_of_a_draft_removes_the_draft_prefix():
+    raw = {**node(7), "title": "Draft: feat: change 7 (ACME-7)", "draft": True}
+    assert sw.parse_mr(raw, REPO) == sw.MR(
+        sw.GITLAB, 7, url(7), "feat: change 7", "ACME-7", True, "feat/7", "develop"
     )
 
 
@@ -552,7 +596,7 @@ def mr_command(tmp_path, monkeypatch):
     )
 
     def run_mr(mrs: list[sw.MR], *argv: str) -> tuple[str, Path]:
-        monkeypatch.setattr(sw, "gitlab_mrs", lambda repo, mine: (mrs, {}))
+        monkeypatch.setattr(sw, "gitlab_mrs", lambda repo, mine, drafts: (mrs, {}))
         assert sw.main(["mr", *argv]) == 0
         return delivered["text"], delivered["path"]
 
@@ -562,11 +606,19 @@ def mr_command(tmp_path, monkeypatch):
 def test_mr_for_one_mr_drafts_in_its_ticket_directory(mr_command, tmp_path, capsys):
     ticket_dir = tmp_path / "tmp" / "add-cache_ACME-2"
     ticket_dir.mkdir(parents=True)
-    draft = dataclasses.replace(mr(2, "feat: add a cache", "ACME-2"), draft=True)
-    text, path = mr_command([draft], "--note", "  Small change.  ")
+    text, path = mr_command(
+        [draft(mr(2, "feat: add a cache", "ACME-2"))], "--note", "  Small change.  "
+    )
     assert path == ticket_dir / "slack-mr.md"
+    assert text.splitlines()[0].endswith(" (draft)  ")
     assert text.splitlines()[2:] == ["Small change.  ", "_Please review_"]
     assert "!2 is a draft" in capsys.readouterr().err
+
+
+def test_mr_include_drafts_needs_mine(capsys):
+    with pytest.raises(SystemExit):
+        sw.parse_args(["mr", "--include-drafts"])
+    assert "--include-drafts needs --mine" in capsys.readouterr().err
 
 
 def test_mr_for_many_mrs_drafts_outside_any_ticket_directory(mr_command, tmp_path):
@@ -711,47 +763,71 @@ def fake_gh(monkeypatch, data: dict) -> list[tuple[str, dict]]:
 REPOSITORY = {"defaultBranchRef": {"name": "main"}}
 
 
-def test_github_prs_mine(monkeypatch):
+def test_github_prs_mine(monkeypatch, capsys):
     nodes = [
         pr_node(10),
         pr_node(9, base="feat/8", ref=base_ref(parents=(parent(8),))),
         pr_node(8),
+        pr_node(11, draft=True),
     ]
     calls = fake_gh(monkeypatch, {"repository": REPOSITORY, "search": {"nodes": nodes}})
-    prs, parents = sw.github_prs(GH_REPO, mine=True)
+    prs, parents = sw.github_prs(GH_REPO, mine=True, drafts=False)
     assert [pr.iid for pr in prs] == [8, 9, 10]
     assert parents == {"feat/8": [pr_ref(8)]}
+    assert "drafts left out: #11; add --include-drafts" in capsys.readouterr().err
     [(query, variables)] = calls
     assert query == sw.GH_QUERY_MINE
     assert variables == {
         "owner": "acme",
         "name": "query-api",
-        "search": "repo:acme/query-api is:pr is:open draft:false author:@me",
+        "search": "repo:acme/query-api is:pr is:open author:@me",
     }
+
+
+def test_github_prs_mine_with_drafts(monkeypatch, capsys):
+    nodes = [pr_node(10), pr_node(11, draft=True)]
+    fake_gh(monkeypatch, {"repository": REPOSITORY, "search": {"nodes": nodes}})
+    prs, _ = sw.github_prs(GH_REPO, mine=True, drafts=True)
+    assert [(pr.iid, pr.draft) for pr in prs] == [(10, False), (11, True)]
+    assert capsys.readouterr().err == ""
 
 
 def test_github_prs_for_the_branch(monkeypatch):
     repository = {**REPOSITORY, "pullRequests": {"nodes": [pr_node(9)]}}
     calls = fake_gh(monkeypatch, {"repository": repository})
-    prs, parents = sw.github_prs(GH_REPO, mine=False)
+    prs, parents = sw.github_prs(GH_REPO, mine=False, drafts=False)
     assert [pr.iid for pr in prs] == [9]
     assert parents == {}
     assert calls[0][1] == {"owner": "acme", "name": "query-api", "branch": "feat/9"}
 
 
+def test_github_prs_for_the_branch_keeps_a_draft(monkeypatch):
+    repository = {**REPOSITORY, "pullRequests": {"nodes": [pr_node(9, draft=True)]}}
+    fake_gh(monkeypatch, {"repository": repository})
+    [pr] = sw.github_prs(GH_REPO, mine=False, drafts=False)[0]
+    assert pr.draft
+
+
 @pytest.mark.parametrize(
-    ("mine", "nodes", "message"),
+    ("mine", "drafts", "nodes", "message"),
     [
-        (False, [], "no open PR for branch 'feat/9' in acme/query-api"),
-        (False, [pr_node(9), pr_node(7)], "more than one open PR: #7, #9"),
-        (True, [], "you have no open, non-draft PRs in acme/query-api"),
+        (False, False, [], "no open PR for branch 'feat/9' in acme/query-api"),
+        (False, False, [pr_node(9), pr_node(7)], "more than one open PR: #7, #9"),
+        (True, False, [], "you have no open, non-draft PRs in acme/query-api"),
+        (
+            True,
+            False,
+            [pr_node(9, draft=True)],
+            "you have no open, non-draft PRs in acme/query-api",
+        ),
+        (True, True, [], "you have no open PRs in acme/query-api"),
     ],
 )
-def test_github_prs_refuse(monkeypatch, mine, nodes, message):
+def test_github_prs_refuse(monkeypatch, mine, drafts, nodes, message):
     repository = {**REPOSITORY, "pullRequests": {"nodes": nodes}}
     fake_gh(monkeypatch, {"repository": repository, "search": {"nodes": nodes}})
     with pytest.raises(sw.SlackwriteError, match=message):
-        sw.github_prs(GH_REPO, mine)
+        sw.github_prs(GH_REPO, mine, drafts)
 
 
 def test_a_stack_of_prs_sets_the_list_and_the_order(monkeypatch):
@@ -762,12 +838,30 @@ def test_a_stack_of_prs_sets_the_list_and_the_order(monkeypatch):
         pr_node(10),
     ]
     fake_gh(monkeypatch, {"repository": REPOSITORY, "search": {"nodes": nodes}})
-    prs, parents = sw.github_prs(GH_REPO, mine=True)
+    prs, parents = sw.github_prs(GH_REPO, mine=True, drafts=False)
     deps = sw.dependencies(prs, parents)
     assert [pr.iid for pr in sw.merge_order(prs, deps)] == [6, 8, 9, 10]
     assert sw.render_order(prs, deps) == (
         f"Start with {pr_link(8)}. {pr_link(9)} is stacked on {pr_link(8)}."
     )
+
+
+def test_a_stacked_draft_is_marked_and_ordered(monkeypatch):
+    nodes = [
+        pr_node(8),
+        pr_node(9, base="feat/8", ref=base_ref(parents=(parent(8),)), draft=True),
+    ]
+    fake_gh(monkeypatch, {"repository": REPOSITORY, "search": {"nodes": nodes}})
+    prs, parents = sw.github_prs(GH_REPO, mine=True, drafts=True)
+    deps = sw.dependencies(prs, parents)
+    notes = [sw.render_order(prs, deps)]
+    text = sw.render_mr("query-api", sw.merge_order(prs, deps), SITE, notes)
+    assert text.splitlines()[3:6] == [
+        f"- {pr_link(9)} (draft) feat: change 9"
+        f" ([ACME-9](https://{SITE}/browse/ACME-9))",
+        "",
+        f"Start with {pr_link(8)}. {pr_link(9)} is stacked on {pr_link(8)}.",
+    ]
 
 
 @pytest.mark.parametrize("text", ["#14:#15", "#14:15"])

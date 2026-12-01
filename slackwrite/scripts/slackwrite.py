@@ -10,9 +10,14 @@ Types (subcommands):
 
     mr    ask for review of the open MR for the current branch, or with
           --mine, of every open, non-draft MR you authored in the repo
+          (with --include-drafts, of the drafts too)
 
 Here "MR" means a GitLab merge request or a GitHub pull request. The message
 uses the forge's own words: "MR !12" on GitLab, "PR #12" on GitHub.
+
+--mine leaves out your drafts, and warns which ones it left out. A draft can
+be unfinished, so only --include-drafts adds them. The message marks each
+draft that it lists, so that reviewers do not expect it to merge soon.
 
 The repo comes from the upstream of the current branch: the URL of its remote
 gives the host and the project path. A remote on github.com is a GitHub repo,
@@ -65,6 +70,8 @@ _REMOTE = re.compile(
 )
 # A ticket key in parentheses at the end of an MR title: "feat(x): y (ACME-1)".
 _TITLE_KEY = re.compile(r"^(?P<title>.*?)\s*\((?P<key>[A-Z][A-Z0-9_]*-\d+)\)\s*$")
+# The prefixes that make a GitLab MR a draft: "Draft:", "[Draft]", "(Draft)".
+_DRAFT_PREFIX = re.compile(r"^\s*(?:(?:draft:|\[draft\]|\(draft\))\s*)+", re.I)
 
 # The kinds of merge order, and how a sentence words each: about one of many
 # MRs, and in the message about one MR.
@@ -86,12 +93,15 @@ _URL_IID = re.compile(r"/\d+$")
 # The trailing "  " before \n is a Markdown hard line break. Keeping it inside
 # the quotes protects it from editors that strip trailing whitespace.
 
-MR_ONE = "{repo}: [{noun} {label}]({url})  \n{title}{jira}  \n{notes}_Please review_"
+MR_ONE = (
+    "{repo}: [{noun} {label}]({url}){draft}  \n{title}{jira}  \n{notes}_Please review_"
+)
 MR_ONE_NOTE = "{text}  \n"
 MR_MANY = "{repo} {noun}s:\n\n{lines}\n\n{notes}_Please review_"
 MR_MANY_NOTE = "{text}\n\n"
-MR_LINE = "- [{label}]({url}) {title}{jira}"
+MR_LINE = "- [{label}]({url}){draft} {title}{jira}"
 JIRA_REF = " ([{key}]({url}))"
+DRAFT_MARK = " (draft)"
 MR_REF = "[{label}]({url})"
 ORDER_START = "Start with {refs}."
 ORDER_ONE = "{verb} {on}."
@@ -122,7 +132,7 @@ query($path: ID!, $projectPath: String!) {
   project(fullPath: $path) { ...base }
   currentUser {
     authoredMergeRequests(
-      projectPath: $projectPath, state: opened, draft: false, first: 100
+      projectPath: $projectPath, state: opened, first: 100
     ) { nodes { ...mr } }
   }
 }
@@ -195,8 +205,8 @@ query($owner: String!, $name: String!, $branch: String!) {
 """
     + _GH_FRAGMENTS
 )
-# A GitHub search for your open, non-draft PRs in one repo.
-GH_SEARCH_MINE = "repo:{path} is:pr is:open draft:false author:@me"
+# A GitHub search for your open PRs in one repo, drafts too (see found).
+GH_SEARCH_MINE = "repo:{path} is:pr is:open author:@me"
 # The ruleset rule that makes a branch take changes only through a PR.
 GH_PR_RULE = "PULL_REQUEST"
 
@@ -323,18 +333,37 @@ def graphql(repo: Repo, query: str, **variables: object) -> dict:
     return json.loads(out)["data"]
 
 
-def split_title(title: str) -> tuple[str, str | None]:
-    """Split the ticket key off the end of an MR title, if the title has one."""
+def split_title(title: str, draft: bool) -> tuple[str, str | None]:
+    """Split the ticket key off the end of an MR title, if the title has one.
+
+    For a draft, also remove the draft prefix that GitLab keeps in the title.
+    The message marks a draft by itself, the same way on each forge.
+    """
+    if draft:
+        title = _DRAFT_PREFIX.sub("", title)
     m = _TITLE_KEY.match(title)
     return (m["title"], m["key"]) if m else (title, None)
 
 
-def found(repo: Repo, mrs: list[MR], mine: bool) -> list[MR]:
-    """Return `mrs` by MR number, if they suit the request; else raise."""
+def found(repo: Repo, mrs: list[MR], mine: bool, drafts: bool) -> list[MR]:
+    """Return `mrs` by MR number, if they suit the request; else raise.
+
+    With `mine`, leave out the drafts and name them in a warning, unless
+    `drafts` is true. The queries for `mine` return the drafts too, so this is
+    the one place that decides.
+    """
     mrs = sorted(mrs, key=lambda mr: mr.iid)
     noun = repo.forge.noun
+    if mine and not drafts:
+        if left_out := [mr.ref.label for mr in mrs if mr.draft]:
+            warn(
+                f"drafts left out: {', '.join(left_out)}; "
+                "add --include-drafts to list them"
+            )
+        mrs = [mr for mr in mrs if not mr.draft]
     if mine and not mrs:
-        raise SlackwriteError(f"you have no open, non-draft {noun}s in {repo.path}")
+        kind = "open" if drafts else "open, non-draft"
+        raise SlackwriteError(f"you have no {kind} {noun}s in {repo.path}")
     if not mrs:
         raise SlackwriteError(
             f"no open {noun} for branch {repo.branch!r} in {repo.path}"
@@ -361,7 +390,7 @@ def gitlab_graphql(repo: Repo, query: str, **variables: object) -> dict:
 
 def parse_mr(node: dict, repo: Repo) -> MR:
     """Return the MR in a GraphQL `mr` fragment."""
-    title, key = split_title(node["title"])
+    title, key = split_title(node["title"], node["draft"])
     blocking = node["blockingMergeRequests"]
     if blocking["hiddenCount"]:
         warn(
@@ -398,11 +427,13 @@ def is_base(branch: str, patterns: Sequence[str]) -> bool:
     )
 
 
-def gitlab_mrs(repo: Repo, mine: bool) -> tuple[list[MR], dict[str, list[Ref]]]:
+def gitlab_mrs(
+    repo: Repo, mine: bool, drafts: bool
+) -> tuple[list[MR], dict[str, list[Ref]]]:
     """Return the MRs by MR number, and their stack parents by source branch.
 
     The MRs are the open MR for the upstream branch, or with `mine`, your
-    open, non-draft MRs.
+    open MRs: with `drafts`, the drafts too.
     """
     if mine:
         data = gitlab_graphql(repo, QUERY_MINE, path=repo.path, projectPath=repo.path)
@@ -410,7 +441,7 @@ def gitlab_mrs(repo: Repo, mine: bool) -> tuple[list[MR], dict[str, list[Ref]]]:
     else:
         data = gitlab_graphql(repo, QUERY_BRANCH, path=repo.path, branch=repo.branch)
         nodes = data["project"]["mergeRequests"]["nodes"]
-    mrs = found(repo, [parse_mr(node, repo) for node in nodes], mine)
+    mrs = found(repo, [parse_mr(node, repo) for node in nodes], mine, drafts)
     return mrs, stack_parents(repo, mrs, base_branches(data["project"]))
 
 
@@ -434,7 +465,7 @@ def stack_parents(
 
 def parse_pr(node: dict) -> MR:
     """Return the PR in a GraphQL `pr` fragment."""
-    title, key = split_title(node["title"])
+    title, key = split_title(node["title"], node["isDraft"])
     return MR(
         GITHUB, node["number"], node["url"], title, key, node["isDraft"],
         node["headRefName"], node["baseRefName"],
@@ -470,11 +501,13 @@ def gh_parents(node: dict, repo: Repo, default: str) -> list[Ref]:
     return parents
 
 
-def github_prs(repo: Repo, mine: bool) -> tuple[list[MR], dict[str, list[Ref]]]:
+def github_prs(
+    repo: Repo, mine: bool, drafts: bool
+) -> tuple[list[MR], dict[str, list[Ref]]]:
     """Return the PRs by PR number, and their stack parents by head branch.
 
     The PRs are the open PR for the upstream branch, or with `mine`, your
-    open, non-draft PRs.
+    open PRs: with `drafts`, the drafts too.
     """
     owner, _, name = repo.path.partition("/")
     if mine:
@@ -486,7 +519,7 @@ def github_prs(repo: Repo, mine: bool) -> tuple[list[MR], dict[str, list[Ref]]]:
             repo, GH_QUERY_BRANCH, owner=owner, name=name, branch=repo.branch
         )
         nodes = data["repository"]["pullRequests"]["nodes"]
-    mrs = found(repo, [parse_pr(node) for node in nodes], mine)
+    mrs = found(repo, [parse_pr(node) for node in nodes], mine, drafts)
     default = data["repository"]["defaultBranchRef"]["name"]
     parents = {}
     for node in nodes:
@@ -613,7 +646,13 @@ def render_mr(
         jira = ""
         if mr.key:
             jira = JIRA_REF.format(key=mr.key, url=f"https://{site}/browse/{mr.key}")
-        return {"label": mr.ref.label, "url": mr.url, "title": mr.title, "jira": jira}
+        return {
+            "label": mr.ref.label,
+            "url": mr.url,
+            "draft": DRAFT_MARK if mr.draft else "",
+            "title": mr.title,
+            "jira": jira,
+        }
 
     noun = mrs[0].forge.noun
     if len(mrs) == 1:
@@ -655,7 +694,7 @@ def deliver(text: str, path: Path) -> None:
 def cmd_mr(args: argparse.Namespace) -> int:
     repo = current_repo()
     gather = github_prs if repo.forge is GITHUB else gitlab_mrs
-    mrs, parents = gather(repo, args.mine)
+    mrs, parents = gather(repo, args.mine, args.include_drafts)
     for mr in mrs:
         if mr.draft:
             warn(f"{mr.ref.label} is a draft")
@@ -692,6 +731,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "not only the MR for the current branch",
     )
     sp_mr.add_argument(
+        "--include-drafts",
+        action="store_true",
+        help="with --mine, list your drafts too; the message marks each one",
+    )
+    sp_mr.add_argument(
         "--after",
         action="append",
         default=[],
@@ -708,7 +752,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     sp_mr.set_defaults(func=cmd_mr)
 
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # Without --mine, the message covers the branch's MR even when it is a draft.
+    if args.type == "mr" and args.include_drafts and not args.mine:
+        sp_mr.error("--include-drafts needs --mine")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

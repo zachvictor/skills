@@ -47,16 +47,29 @@ Run it from inside the repo working tree:
 If this skill is installed in another folder, such as `~/.codex/skills/slackwrite`, use
 that folder in place of `~/.claude/skills/slackwrite`. This applies to `find_leads.py` too.
 
-| Command                         | The message covers                                               |
-|---------------------------------|------------------------------------------------------------------|
-| `slackwrite.py mr`              | The open MR whose source branch is the current branch's upstream |
-| `slackwrite.py mr --mine`       | Every open, non-draft MR that the user authored in the repo      |
-| `slackwrite.py mr --after A:B`  | Either form, with the order "A merges after B" (repeatable)      |
-| `slackwrite.py mr ... --note T` | The same, with the sentence `T` above the closing request        |
+| Command                                    | The message covers                                               |
+|--------------------------------------------|------------------------------------------------------------------|
+| `slackwrite.py mr`                         | The open MR whose source branch is the current branch's upstream |
+| `slackwrite.py mr --mine`                  | Every open, non-draft MR that the user authored in the repo      |
+| `slackwrite.py mr --mine --include-drafts` | Every open MR that the user authored in the repo, drafts too     |
+| `slackwrite.py mr --after A:B`             | Any form above, with the order "A merges after B" (repeatable)   |
+| `slackwrite.py mr ... --note T`            | The same, with the sentence `T` above the closing request        |
 
 The script prints the message, the path of the draft, and a line from slackcopy. Then do
 the checks in Merge order. Show the final message to the user, and say that it is on the
 clipboard.
+
+## Drafts
+
+`--mine` leaves out the user's drafts, and a warning names them. A draft can be
+unfinished, so do not add `--include-drafts` on your own:
+
+- If the warning names drafts, tell the user which ones the message leaves out.
+- Add `--include-drafts` only when the user wants review of a draft, such as a stacked
+  draft that waits for its base to merge.
+
+The message marks each draft with `(draft)` after its link, so reviewers do not expect it
+to merge soon. A stacked draft also gets its "stacked on" sentence (see Merge order).
 
 If the script fails, report its error. Common causes:
 
@@ -138,18 +151,25 @@ Do not add a note that you could not check. Report it to the user instead.
 4. On GitHub, one GraphQL query through `gh api graphql` gives each PR's number, URL,
    title, draft state, and branches, and the repo's default branch. For each PR's base
    branch, it also gives the protection and the open PRs from that branch. With
-   `--mine`, the query searches the repo for `is:pr is:open draft:false author:@me`.
-5. A ticket key in parentheses at the end of a title, as in
+   `--mine`, the query searches the repo for `is:pr is:open author:@me`.
+5. With `--mine`, both queries return the drafts too. The script then leaves them out,
+   unless `--include-drafts` is set. This rule is in one place for both forges.
+6. A ticket key in parentheses at the end of a title, as in
    `feat(db): add a table (ACME-123)`, becomes a Jira link. The script removes the key
    from the title that it shows. A title without a key gets no Jira link.
-6. The Jira site comes from `site` in the jira-ticket config: `$JIRA_TICKET_CONFIG`, else
+7. For a draft, the script also removes the draft prefix (`Draft:`, `[Draft]`, or
+   `(Draft)`) that GitLab keeps in the title. The `(draft)` mark takes its place, the
+   same on both forges.
+8. The Jira site comes from `site` in the jira-ticket config: `$JIRA_TICKET_CONFIG`, else
    `~/.claude/jira-ticket.toml`.
-7. One MR gets a three-line message. Two or more MRs get a bulleted list in merge order.
+9. One MR gets a three-line message. Two or more MRs get a bulleted list in merge order.
    The merge order and the note go above the closing request: on a line each for one MR,
    as a paragraph each for more.
 
-The script warns on stderr when the branch's MR is a draft, and when a GitLab MR has
-blocking MRs that the user cannot see. `--mine` leaves drafts out.
+The script warns on stderr when an MR in the message is a draft, when `--mine` leaves
+drafts out, and when a GitLab MR has blocking MRs that the user cannot see.
+`--include-drafts` without `--mine` is an error: without `--mine`, the message covers the
+branch's MR even when it is a draft.
 
 ## What find_leads.py searches
 
