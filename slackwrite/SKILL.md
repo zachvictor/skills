@@ -78,7 +78,8 @@ If the script fails, report its error. Common causes:
 - `glab` is not authenticated. Suggest `! glab auth login --web`.
 - `gh` is not authenticated. Suggest `! gh auth login --web`.
 - The CLI's user cannot see the project.
-- The jira-ticket config is missing or has no `site`.
+- The jira-ticket config is missing or has no `site`. A `site` in a team file that the
+  config includes does not count: see step 6 of What the script does.
 
 ## Merge order
 
@@ -161,7 +162,8 @@ Do not add a note that you could not check. Report it to the user instead.
    `(Draft)`) that GitLab keeps in the title. The `(draft)` mark takes its place, the
    same on both forges.
 8. The Jira site comes from `site` in the jira-ticket config: `$JIRA_TICKET_CONFIG`, else
-   `~/.claude/jira-ticket.toml`.
+   `~/.claude/jira-ticket.toml`. The script does not read the team files that the config
+   includes. So when a team file sets `site`, the config itself must set it too.
 9. One MR gets a three-line message. Two or more MRs get a bulleted list in merge order.
    The merge order and the note go above the closing request: on a line each for one MR,
    as a paragraph each for more.
