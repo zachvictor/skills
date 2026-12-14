@@ -2,6 +2,8 @@ name: tests
 
 on:
   push:
+  # Shows the result on the pull request, tested on the merge with the base.
+  pull_request:
   workflow_dispatch:
 
 permissions:
