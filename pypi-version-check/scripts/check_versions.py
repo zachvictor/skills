@@ -494,9 +494,7 @@ def update_pyproject_toml(path: Path, updates: dict[str, str], operator: str):
                 re.IGNORECASE,
             )
             segment = unpinned.sub(
-                lambda m, v=ver: (
-                    f"{m['lead']}{m['q']}{m['name']}{operator}{v}{m['q']}"
-                ),
+                lambda m, v=ver: f"{m['lead']}{m['q']}{m['name']}{operator}{v}{m['q']}",
                 segment,
             )
         text = text[:start] + segment + text[end:]
