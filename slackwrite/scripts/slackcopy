@@ -8,7 +8,9 @@
 #   - the newline after each <br /> is removed (Slack pastes it as a
 #     leading space on the next line)
 #   - top-level blocks get an explicit <p><br></p> between them
-#     (Slack drops blank lines implied by paragraph margins)
+#     (Slack drops blank lines implied by paragraph margins), except
+#     before a fenced code block whose opening fence directly follows
+#     a non-blank line: that block stays attached to its lead-in
 # HTML input (.html/.htm) is copied verbatim: author it pre-tuned.
 #
 # The clipboard gets two flavors: public.html (rich paste into Slack
@@ -17,6 +19,8 @@
 #
 # Known limits: content inside fenced code blocks is not shielded
 # from the block-separator pass; fine for prose-and-links messages.
+# Indented (unfenced) code blocks are refused: the fence-to-<pre>
+# matching counts fences, and an indented block would shift it.
 #
 # Usage: slackcopy FILE.md
 #        slackcopy FILE.html
@@ -42,19 +46,44 @@ else
   esac
 fi
 
+fence_flags() {
+  # For each fenced code block in the Markdown on stdin, in order:
+  # 1 if the line before its opening fence is non-blank (the block is
+  # attached to its lead-in), else 0. Space-separated.
+  awk '
+    function fence(s) {
+      if (!match(s, /^[ \t]*(```+|~~~+)/)) return ""
+      f = substr(s, RSTART, RLENGTH); sub(/^[ \t]*/, "", f); return f
+    }
+    {
+      f = fence($0)
+      if (open == "" && f != "") {
+        open = f
+        printf "%s ", (NR > 1 && prev !~ /^[ \t]*$/) ? 1 : 0
+      } else if (open != "" && f != "" && substr(f, 1, 1) == substr(open, 1, 1) \
+                 && length(f) >= length(open) && $0 ~ /^[ \t]*(`+|~+)[ \t]*$/) {
+        open = ""
+      }
+      prev = $0
+    }'
+}
+
 tune_html() {
-  # &nbsp;-guard spaces that abut anchors and join each line that
-  # follows a <br /> onto it (slurp mode, so the substitution can see
-  # the newline). Then insert <p><br></p> between top-level blocks
-  # (depth-tracked so nested <p> inside lists/blockquotes don't get
-  # separators).
+  # $1: the fence_flags of the source. &nbsp;-guard spaces that abut
+  # anchors and join each line that follows a <br /> onto it (slurp
+  # mode, so the substitution can see the newline). Then insert
+  # <p><br></p> between top-level blocks (depth-tracked so nested <p>
+  # inside lists/blockquotes don't get separators), except before a
+  # top-level <pre> whose fence is attached to its lead-in.
   perl -0777 -pe 's{ <a\b}{&nbsp;<a}g; s{</a> }{</a>&nbsp;}g; s{<br />\n}{<br />}g' |
-    awk '
+    awk -v flags="$1" '
+      BEGIN { split(flags, attached, " ") }
       {
         if (depth == 0 && $0 ~ /^<(p|ul|ol|h[1-6]|blockquote|pre|table|hr)([ >\/]|$)/) {
-          if (seen) print "<p><br></p>"
+          if (seen && !($0 ~ /^<pre([ >]|$)/ && attached[pre + 1] == 1)) print "<p><br></p>"
           seen = 1
         }
+        pre += gsub(/<pre[ >]/, "&")
         if ($0 ~ /^<(ul|ol|blockquote)([ >]|$)/) depth++
         if ($0 ~ /^<\/(ul|ol|blockquote)>/) depth--
         print
@@ -65,7 +94,15 @@ if [[ $kind == html ]]; then
   html_out=$src
   plain_out=$(print -r -- "$src" | pandoc -f html -t plain --wrap=none)
 else
-  html_out=$(print -r -- "$src" | pandoc -f gfm -t html --wrap=none | tune_html)
+  html_raw=$(print -r -- "$src" | pandoc -f gfm -t html --wrap=none)
+  flags=$(print -r -- "$src" | fence_flags)
+  n_fences=${#${(z)flags}}
+  n_pre=$(print -r -- "$html_raw" | grep -o '<pre[ >]' | wc -l | tr -d ' ')
+  if (( n_fences != n_pre )); then
+    print -u2 "slackcopy: $n_fences fenced code blocks but $n_pre <pre> blocks; use fences, not indented code blocks"
+    exit 1
+  fi
+  html_out=$(print -r -- "$html_raw" | tune_html "$flags")
   plain_out=$src
 fi
 
