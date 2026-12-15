@@ -213,6 +213,11 @@ Each run replaces the file.
 the Markdown source on the macOS clipboard. Slack's composer keeps the links and the
 emphasis from the HTML. The script needs macOS, zsh, and pandoc.
 
+A draft can hold a main message and its thread replies, with a `---` line between them.
+Put a blank line above the `---`; directly under text, it makes that text a heading.
+`slackcopy DRAFT 2` copies only the second section. Without a number, it copies the
+whole draft.
+
 This copy of slackcopy belongs to the skill, so the skill does not depend on a copy on
 `PATH`. If you keep another copy, compare the two with `diff` when either one changes.
 

@@ -22,15 +22,22 @@
 # Indented (unfenced) code blocks are refused: the fence-to-<pre>
 # matching counts fences, and an indented block would shift it.
 #
-# Usage: slackcopy FILE.md
+# Sections: a Markdown draft can hold a main message and its thread
+# replies, separated by a line that is exactly `---` with a blank line
+# (or the start of the file) above it, outside a code block. (Directly
+# under text, `---` underlines a heading instead.) SECTION copies only
+# that section, numbered from 1. Without SECTION, the whole file is
+# copied, and the rules render as horizontal rules.
+#
+# Usage: slackcopy FILE.md [SECTION]
 #        slackcopy FILE.html
-#        slackcopy -          # Markdown on stdin
+#        slackcopy - [SECTION]  # Markdown on stdin
 set -eu
 
-if [[ $# -ne 1 ]]; then
-  print -u2 "usage: slackcopy FILE.md|FILE.html|-"
-  exit 2
-fi
+usage() { print -u2 "usage: slackcopy FILE.md|- [SECTION] | slackcopy FILE.html"; exit 2 }
+(( $# == 1 || $# == 2 )) || usage
+section=${2-}
+[[ -z $section || $section == <1-> ]] || usage
 
 command -v pandoc >/dev/null || { print -u2 "slackcopy: needs pandoc (brew install pandoc)"; exit 1 }
 
@@ -45,28 +52,57 @@ else
     *)            kind=md ;;
   esac
 fi
+[[ $kind == md || -z $section ]] || { print -u2 "slackcopy: SECTION works only with Markdown"; exit 2 }
+
+# Awk code that fence_flags and md_sections share. Call track($0) on
+# every line. Afterward, open is non-empty inside a fenced code block
+# (its opening fence line included), and opened is 1 on the line that
+# opened one.
+awk_fences='
+  function track(line,   f) {
+    opened = 0; f = ""
+    if (match(line, /^[ \t]*(```+|~~~+)/)) { f = substr(line, RSTART, RLENGTH); sub(/^[ \t]*/, "", f) }
+    if (open == "" && f != "") { open = f; opened = 1 }
+    else if (open != "" && f != "" && substr(f, 1, 1) == substr(open, 1, 1) \
+             && length(f) >= length(open) && line ~ /^[ \t]*(`+|~+)[ \t]*$/) open = ""
+  }'
 
 fence_flags() {
   # For each fenced code block in the Markdown on stdin, in order:
   # 1 if the line before its opening fence is non-blank (the block is
   # attached to its lead-in), else 0. Space-separated.
-  awk '
-    function fence(s) {
-      if (!match(s, /^[ \t]*(```+|~~~+)/)) return ""
-      f = substr(s, RSTART, RLENGTH); sub(/^[ \t]*/, "", f); return f
-    }
+  awk "$awk_fences"'
     {
-      f = fence($0)
-      if (open == "" && f != "") {
-        open = f
-        printf "%s ", (NR > 1 && prev !~ /^[ \t]*$/) ? 1 : 0
-      } else if (open != "" && f != "" && substr(f, 1, 1) == substr(open, 1, 1) \
-                 && length(f) >= length(open) && $0 ~ /^[ \t]*(`+|~+)[ \t]*$/) {
-        open = ""
-      }
+      track($0)
+      if (opened) printf "%s ", (NR > 1 && prev !~ /^[ \t]*$/) ? 1 : 0
       prev = $0
     }'
 }
+
+md_sections() {
+  # $1 = 0: print the number of sections in the Markdown on stdin.
+  # $1 = N: print section N, without its leading blank lines.
+  awk -v want="$1" "$awk_fences"'
+    {
+      track($0)
+      if (open == "" && $0 ~ /^---[ \t]*$/ && (NR == 1 || prev ~ /^[ \t]*$/)) { n++; started = 0; prev = $0; next }
+      if (n + 1 == want && (started || $0 !~ /^[ \t]*$/)) { print; started = 1 }
+      prev = $0
+    }
+    END { if (want == 0) print n + 1 }'
+}
+
+where=$infile
+if [[ $kind == md ]]; then
+  n_sections=$(print -r -- "$src" | md_sections 0)
+  if [[ -n $section ]]; then
+    (( section <= n_sections )) || { print -u2 "slackcopy: no section $section; ${infile} has $n_sections"; exit 1 }
+    src=$(print -r -- "$src" | md_sections "$section")
+    where="${infile}, section $section of $n_sections"
+  elif (( n_sections > 1 )); then
+    where="${infile}, all $n_sections sections (pass a SECTION number to copy one)"
+  fi
+fi
 
 tune_html() {
   # $1: the fence_flags of the source. &nbsp;-guard spaces that abut
@@ -117,4 +153,4 @@ pb.setStringForType(env.objectForKey('SLACKCOPY_HTML'), $.NSPasteboardTypeHTML)
 pb.setStringForType(env.objectForKey('SLACKCOPY_PLAIN'), $.NSPasteboardTypeString)
 JXA
 
-print "slackcopy: clipboard set (HTML + plain) from ${infile}"
+print "slackcopy: clipboard set (HTML + plain) from ${where}"
